@@ -50,16 +50,24 @@ jobs:
           cfg_path = Path("data/config.json")
           cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
           fallbacks = [
-              ("GOOGLE_API_KEY", "gemini", "gemini-3.6-flash", None),
+              ("GOOGLE_API_KEY", "gemini", "gemini-3.5-flash-lite", None),
               ("DEEPSEEK_API_KEY", "deepseek", "deepseek-chat", "https://api.deepseek.com"),
               ("DASHSCOPE_API_KEY", "ali", "qwen-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
               ("OPENAI_API_KEY", "openai", "gpt-5.6-sol", None),
               ("ANTHROPIC_API_KEY", "anthropic", "claude-sonnet-5-5", None),
           ]
-          primary_env = cfg["ai"].get("api_key_env", "GOOGLE_API_KEY")
+          ai_cfg = cfg["ai"]
+          primary_env = (
+              ai_cfg["models"][0].get("api_key_env", "GOOGLE_API_KEY")
+              if "models" in ai_cfg
+              else ai_cfg.get("api_key_env", "GOOGLE_API_KEY")
+          )
           if not os.getenv(primary_env):
               for env_name, provider, model, base_url in fallbacks:
                   if os.getenv(env_name):
+                      cfg["ai"] = {
+                          k: v for k, v in ai_cfg.items() if k != "models"
+                      }
                       cfg["ai"]["provider"] = provider
                       cfg["ai"]["model"] = model
                       cfg["ai"]["api_key_env"] = env_name
