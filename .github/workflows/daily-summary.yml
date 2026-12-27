@@ -1,0 +1,97 @@
+name: Daily Horizon Summary
+
+on:
+  schedule:
+    # UTC 00:30 = 08:30 Asia/Shanghai (Beijing Time)
+    - cron: '30 0 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: daily-horizon-summary-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  daily-summary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install dependencies
+        run: uv sync --frozen --no-dev
+
+      - name: Restore historical digests from gh-pages for 14-day dedup
+        run: uv run python scripts/restore_history_from_pages.py
+
+      - name: Prepare GitHub Actions config
+        env:
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+        run: |
+          cp data/config.github.json data/config.json
+          uv run python -c '
+          import json, os
+          from pathlib import Path
+          cfg_path = Path("data/config.json")
+          cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+          fallbacks = [
+              ("GOOGLE_API_KEY", "gemini", "gemini-3.6-flash", None),
+              ("DEEPSEEK_API_KEY", "deepseek", "deepseek-chat", "https://api.deepseek.com"),
+              ("DASHSCOPE_API_KEY", "ali", "qwen-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+              ("OPENAI_API_KEY", "openai", "gpt-5.6-sol", None),
+              ("ANTHROPIC_API_KEY", "anthropic", "claude-sonnet-5-5", None),
+          ]
+          primary_env = cfg["ai"].get("api_key_env", "GOOGLE_API_KEY")
+          if not os.getenv(primary_env):
+              for env_name, provider, model, base_url in fallbacks:
+                  if os.getenv(env_name):
+                      cfg["ai"]["provider"] = provider
+                      cfg["ai"]["model"] = model
+                      cfg["ai"]["api_key_env"] = env_name
+                      cfg["ai"]["base_url"] = base_url
+                      print(f"Auto-selected configured AI provider: {provider} ({env_name})")
+                      break
+          cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          '
+
+      - name: Run Horizon
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          HORIZON_WEBHOOK_URL: ${{ secrets.HORIZON_WEBHOOK_URL }}
+        run: uv run horizon --hours 24
+
+      - name: Set current date as environment variable
+        run: echo "DATE=$(date +'%Y-%m-%d')" >> $GITHUB_ENV
+
+      - name: Prepare monthly language indexes
+        run: bash scripts/pages-language-index.sh --include-published
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./docs
+          keep_files: true
+          commit_message: "📝 Daily Summary: ${{ env.DATE }}"
+          publish_branch: gh-pages
+          enable_jekyll: true

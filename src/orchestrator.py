@@ -20,6 +20,7 @@ from .ai.enricher import ContentEnricher, EnrichmentBatchResult
 from .ai.tokens import reset_usage
 from .processing import ProfileRegistry, deduplication, filtering
 from .processing.filtering import BalancedDigestResult
+from .processing.history import filter_previously_published_items
 from .processing.selection import DigestSelector, FilteringPipelineResult
 from .processing.tools import ToolRegistry
 
@@ -155,6 +156,17 @@ class HorizonOrchestrator:
                 f"{self.icons['merge']} Merged {total - len(merged)} cross-source duplicates "
                 f"→ {len(merged)} unique items\n"
             )
+        dedup_days = self.config.collection.dedup_history_days
+        if dedup_days > 0:
+            fresh = filter_previously_published_items(
+                merged, self.storage.summaries_dir, days=dedup_days
+            )
+            if len(fresh) < len(merged):
+                self.console.print(
+                    f"{self.icons['merge']} Skipped {len(merged) - len(fresh)} previously published "
+                    f"items (last {dedup_days}d) → {len(fresh)} new items\n"
+                )
+                merged = fresh
         return report, merged
 
     def merge_cross_source_duplicates(self, items: List[ContentItem]) -> List[ContentItem]:

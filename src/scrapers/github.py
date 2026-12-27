@@ -1,9 +1,11 @@
 """GitHub scraper implementation."""
 
+import asyncio
+import base64
 import os
 import re
 from collections.abc import AsyncIterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 from urllib.parse import quote
 import httpx
@@ -11,6 +13,35 @@ from bs4 import BeautifulSoup
 
 from .base import BaseScraper, FetchResult
 from ..models import ContentItem, SourceType, GitHubSourceConfig
+
+
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_PICTURE_TAG_RE = re.compile(r"<picture\b[\s\S]*?</picture>", re.IGNORECASE)
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_EMPTY_HTML_LINE_RE = re.compile(
+    r"^\s*(?:</?(?:div|p|br|hr|center|span|a)\b[^>]*>\s*)+\s*$",
+    re.IGNORECASE,
+)
+_BADGE_LINE_RE = re.compile(
+    r"^\s*(?:\[!\[[^\]]*\]\([^\)]+\)\]\([^\)]+\)|!\[[^\]]*\]\([^\)]*(?:shields\.io|badge|codecov\.io|trendshift\.io|star-history\.com)[^\)]*\))\s*$",
+    re.IGNORECASE,
+)
+
+
+def _clean_readme_excerpt(raw: str, max_chars: int) -> str:
+    """Strip badge walls and HTML boilerplate so the excerpt carries real project docs."""
+    text = _HTML_COMMENT_RE.sub("", raw)
+    text = _PICTURE_TAG_RE.sub("", text)
+    text = _IMG_TAG_RE.sub("", text)
+    kept_lines = []
+    for line in text.splitlines():
+        if _EMPTY_HTML_LINE_RE.match(line) or _BADGE_LINE_RE.match(line):
+            continue
+        kept_lines.append(line.rstrip())
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(0, max_chars - 3)].rstrip() + "..."
 
 class GitHubScraper(BaseScraper):
     """Scraper for GitHub events and releases."""
@@ -68,6 +99,8 @@ class GitHubScraper(BaseScraper):
                 await result.collect(f"{source.owner}/{source.repo}", self._fetch_repo_releases(source, since))
             elif source.type == "trending":
                 await result.collect("trending", self._fetch_trending(source, since))
+            elif source.type == "search":
+                await result.collect(source.category or "search", self._fetch_search(source, since))
             else:
                 result.fail(source.username or source.repo or source.type, ValueError("Invalid GitHub source configuration"))
 
@@ -154,6 +187,133 @@ class GitHubScraper(BaseScraper):
                     },
                 )
             )
+        if source.fetch_readme and items:
+            await self._attach_readmes(items, source.readme_max_chars)
+        return items
+
+    async def _fetch_readme_excerpt(
+        self,
+        repo_path: str,
+        max_chars: int,
+        sem: asyncio.Semaphore,
+    ) -> str:
+        url = f"{self.base_url}/repos/{repo_path}/readme"
+        headers = {**self._get_headers(), "Accept": "application/vnd.github.raw+json"}
+        async with sem:
+            try:
+                response = await self.client.get(url, headers=headers, follow_redirects=True)
+                if response.status_code != 200:
+                    return ""
+                content_type = response.headers.get("content-type", "")
+                if "application/json" in content_type:
+                    payload = response.json()
+                    if isinstance(payload, dict) and payload.get("encoding") == "base64":
+                        raw = base64.b64decode(payload.get("content", "")).decode("utf-8", errors="replace")
+                    else:
+                        raw = str(payload.get("content", "")) if isinstance(payload, dict) else ""
+                else:
+                    raw = response.text
+            except Exception:
+                return ""
+        return _clean_readme_excerpt(raw, max_chars)
+
+    async def _attach_readmes(self, items: List[ContentItem], max_chars: int) -> None:
+        sem = asyncio.Semaphore(5)
+        excerpts = await asyncio.gather(
+            *(self._fetch_readme_excerpt(item.title, max_chars, sem) for item in items)
+        )
+        for item, excerpt in zip(items, excerpts):
+            if excerpt:
+                base = (item.content or "").rstrip()
+                item.content = f"{base}\n\nREADME excerpt:\n{excerpt}" if base else f"README excerpt:\n{excerpt}"
+
+    async def _fetch_search(
+        self,
+        source: GitHubSourceConfig,
+        since: datetime,
+    ) -> List[ContentItem]:
+        """Discover fast-growing repositories via GitHub REST Search API."""
+        today = datetime.now(timezone.utc).date()
+        q_parts: List[str] = []
+        raw_query = (source.query or "").strip()
+        if raw_query:
+            q_parts.append(raw_query)
+        if "archived:" not in raw_query:
+            q_parts.append("archived:false")
+        if "fork:" not in raw_query:
+            q_parts.append("fork:false")
+        if source.language:
+            q_parts.append(f"language:{source.language.strip()}")
+        if source.min_stars is not None:
+            q_parts.append(f"stars:>={source.min_stars}")
+        if source.created_within_days:
+            created_cutoff = (today - timedelta(days=source.created_within_days)).isoformat()
+            q_parts.append(f"created:>={created_cutoff}")
+        if source.pushed_within_days:
+            pushed_cutoff = (today - timedelta(days=source.pushed_within_days)).isoformat()
+            q_parts.append(f"pushed:>={pushed_cutoff}")
+
+        response = await self.client.get(
+            f"{self.base_url}/search/repositories",
+            headers=self._get_headers(),
+            params={
+                "q": " ".join(q_parts),
+                "sort": source.sort,
+                "order": "desc",
+                "per_page": source.max_items,
+            },
+            follow_redirects=True,
+        )
+        response.raise_for_status()
+        repos = (response.json().get("items") or [])[: source.max_items]
+
+        items: List[ContentItem] = []
+        for repo in repos:
+            full_name = (repo.get("full_name") or "").strip()
+            html_url = (repo.get("html_url") or "").strip()
+            if not full_name or not html_url:
+                continue
+            owner = (repo.get("owner") or {}).get("login") or full_name.partition("/")[0]
+            description = (repo.get("description") or "").strip()
+            language = (repo.get("language") or "").strip()
+            stars = repo.get("stargazers_count", 0)
+            topics = repo.get("topics") or []
+            created_raw = repo.get("created_at")
+            published_at = (
+                datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                if created_raw
+                else datetime.now(timezone.utc)
+            )
+            content_parts = [
+                f"GitHub new/rising repository: {full_name}",
+                f"Description: {description}" if description else "",
+                f"Programming language: {language}" if language else "",
+                f"Total stars: {stars}",
+                f"Topics: {', '.join(topics)}" if topics else "",
+                f"Created at: {created_raw}" if created_raw else "",
+            ]
+            items.append(
+                ContentItem(
+                    id=self._generate_id("github", "search", str(repo.get("id") or full_name)),
+                    source_type=SourceType.GITHUB,
+                    title=full_name,
+                    url=html_url,
+                    content="\n".join(part for part in content_parts if part),
+                    author=owner,
+                    published_at=published_at,
+                    profile=source.profile,
+                    metadata={
+                        "stars_total": stars,
+                        "language": language,
+                        "topics": topics,
+                        "source_name": source.category or "github-search",
+                        "category": source.category,
+                    },
+                )
+            )
+
+        if source.fetch_readme and items:
+            await self._attach_readmes(items, source.readme_max_chars)
         return items
 
     async def _user_event_pages(

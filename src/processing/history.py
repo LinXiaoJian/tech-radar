@@ -14,6 +14,8 @@ from urllib.parse import urldefrag
 
 from ..ai.localization import LABELS
 from ..common.links import encode_digest_url
+from ..models import ContentItem
+from .deduplication import _deduplication_url_key
 
 logger = logging.getLogger(__name__)
 
@@ -190,3 +192,55 @@ class HistorySearchTool:
             if len(results) == 3:
                 break
         return results
+
+
+_FRONT_MATTER_RE = re.compile(r"\A---\r?\n[\s\S]*?\r?\n---\r?\n*")
+_RTL_WRAPPER_RE = re.compile(r"\A<div\b[^>]*>\s*([\s\S]*?)\s*</div>\s*\Z")
+_RAW_WRAPPER_RE = re.compile(r"\A\{%\s*raw\s*%\}\r?\n([\s\S]*?)\r?\n\{%\s*endraw\s*%\}\s*\Z")
+_ESCAPED_ENDRAW_RE = re.compile(r"\{%\s*endraw\s*%\}\{\{\s*'\{%'\s*\}\}([^%]*%\})\{%\s*raw\s*%\}")
+
+
+def restore_pages_post_markdown(pages_text: str, digest_date: str) -> str:
+    """Convert a Jekyll gh-pages post back into a standard Horizon digest Markdown body."""
+    body = _FRONT_MATTER_RE.sub("", pages_text).strip()
+    rtl_match = _RTL_WRAPPER_RE.match(body)
+    if rtl_match:
+        body = rtl_match.group(1).strip()
+    raw_match = _RAW_WRAPPER_RE.match(body)
+    if raw_match:
+        body = raw_match.group(1)
+    body = _ESCAPED_ENDRAW_RE.sub(r"{%\1", body).strip()
+    if not body.startswith("# "):
+        body = f"# Horizon Summary - {digest_date}\n\n{body}"
+    return body + "\n"
+
+
+def filter_previously_published_items(
+    items: list[ContentItem],
+    summaries_dir: Path | None,
+    *,
+    days: int,
+    today: date | None = None,
+) -> list[ContentItem]:
+    """Drop items whose canonical URL already appeared in a digest within the past N days.
+
+    Digests from ``today`` are intentionally excluded so re-running the pipeline on the
+    same day does not wipe out the day's own items.
+    """
+    if days <= 0 or summaries_dir is None or not summaries_dir.exists():
+        return list(items)
+
+    ref_today = today or datetime.now(timezone.utc).date()
+    cutoff = ref_today - timedelta(days=days)
+    seen_keys = {
+        _deduplication_url_key(entry.url)
+        for entry in _read_entries(summaries_dir)
+        if cutoff <= entry.digest_date < ref_today
+    }
+    if not seen_keys:
+        return list(items)
+
+    return [
+        item for item in items
+        if _deduplication_url_key(str(item.url)) not in seen_keys
+    ]

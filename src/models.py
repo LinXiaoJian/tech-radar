@@ -321,13 +321,21 @@ def configured_models(ai: AIConfig | AIModelList) -> List[AIModelConfig]:
 class GitHubSourceConfig(BaseModel):
     """GitHub source configuration."""
 
-    type: str  # "user_events", "repo_releases", "trending", etc.
+    type: str  # "user_events", "repo_releases", "trending", "search"
     username: Optional[str] = None
     owner: Optional[str] = None
     repo: Optional[str] = None
     since: Optional[str] = None  # trending chart: "daily" (default), "weekly", "monthly"
-    language: Optional[str] = None  # trending: programming language filter
+    language: Optional[str] = None  # trending / search: programming language filter
     spoken_language: Optional[str] = None  # trending: mapped to spoken_language_code
+    query: Optional[str] = None  # search: custom GitHub search qualifiers
+    created_within_days: Optional[int] = Field(default=None, gt=0)
+    pushed_within_days: Optional[int] = Field(default=None, gt=0)
+    min_stars: Optional[int] = Field(default=None, ge=0)
+    sort: Literal["stars", "updated", "help-wanted-issues"] = "stars"
+    max_items: int = Field(default=15, gt=0, le=50)
+    fetch_readme: bool = False
+    readme_max_chars: int = Field(default=2000, gt=0, le=10000)
     enabled: bool = True
     category: Optional[str] = None
     profile: ProfileRoute = None
@@ -713,6 +721,7 @@ class CollectionConfig(BaseModel):
     # Positivity is collection_hours(), applied once before a run. This field
     # stores the configured number and does not check it again.
     time_window_hours: int = 24
+    dedup_history_days: int = Field(default=0, ge=0, le=365)
 
     @field_validator("time_window_hours", mode="before")
     @classmethod
@@ -721,6 +730,13 @@ class CollectionConfig(BaseModel):
         # collection_hours() can only see the coerced integer.
         if isinstance(value, bool):
             raise ValueError("time_window_hours must be an integer, not a boolean")
+        return value
+
+    @field_validator("dedup_history_days", mode="before")
+    @classmethod
+    def reject_boolean_dedup_days(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("dedup_history_days must be an integer, not a boolean")
         return value
 
 
