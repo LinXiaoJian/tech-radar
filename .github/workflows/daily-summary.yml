@@ -2,8 +2,8 @@ name: Daily Horizon Summary
 
 on:
   schedule:
-    # UTC 01:17 = 09:17 Asia/Shanghai (Beijing Time)
-    - cron: '17 1 * * *'
+    # UTC 23:59 = 07:59 Asia/Shanghai (Beijing Time)
+    - cron: '59 23 * * *'
   workflow_dispatch:
 
 concurrency:
